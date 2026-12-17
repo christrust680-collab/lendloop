@@ -1,0 +1,124 @@
+{
+  "name": "LendLoop \u00b7 Request notification",
+  "id": "LendLoopRequest01",
+  "active": false,
+  "nodes": [
+    {
+      "id": "5f7e18ef-6ab1-5c58-aa98-011095f1a433",
+      "name": "Request webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "lendloop-request"
+    },
+    {
+      "id": "f01fd2dc-e97e-5206-8e97-27890edadf63",
+      "name": "Verify event and sign mock notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nfunction sign(data) {\n  const secret = $env.N8N_TO_CONVEX_SECRET;\n  if (!secret || secret.length < 32) throw new Error('Missing signing secret');\n  const timestamp = Date.now();\n  const payload = JSON.stringify(data);\n  const signature = crypto.createHmac('sha256',secret).update(timestamp+'.'+payload).digest('hex');\n  return {timestamp,payload,signature};\n}\nconst e = $input.first().json.body;\nconst secret = $env.CONVEX_TO_N8N_SECRET;\nif(!secret || secret.length < 32) throw new Error('Missing verification secret');\nif(!e || !Number.isSafeInteger(e.timestamp) || Math.abs(Date.now()-e.timestamp)>300000 || typeof e.payload!=='string' || e.payload.length>100000 || typeof e.signature!=='string' || !/^[a-f0-9]{64}$/.test(e.signature)) throw new Error('Invalid envelope');\nconst actual = crypto.createHmac('sha256',secret).update(e.timestamp+'.'+e.payload).digest();\nif(!crypto.timingSafeEqual(actual,Buffer.from(e.signature,'hex'))) throw new Error('Invalid signature');\nconst data=JSON.parse(e.payload);\nif(data.op!=='request' || typeof data.eventKey!=='string' || typeof data.loanId!=='string' || typeof data.recipientId!=='string' || !['pending','approved','declined','returned','cancelled'].includes(data.status)) throw new Error('Invalid event');\n// No names, contact details or description travel through automation.\nreturn [{json:{envelope:sign({op:'record',kind:'request',eventKey:data.eventKey,loanId:data.loanId,recipientId:data.recipientId})}}];\n"
+      }
+    },
+    {
+      "id": "4637539b-f667-5428-a2d6-5648f0a14252",
+      "name": "Record notification once",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/automation/record' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.envelope) }}",
+        "options": {
+          "timeout": 15000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "5b53368d-a129-5562-b7b2-33e8af256e04",
+      "name": "Respond after durable receipt",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        750,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Request webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify event and sign mock notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify event and sign mock notification": {
+      "main": [
+        [
+          {
+            "node": "Record notification once",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record notification once": {
+      "main": [
+        [
+          {
+            "node": "Respond after durable receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "errorWorkflow": "LendLoopError001"
+  },
+  "pinData": {}
+}

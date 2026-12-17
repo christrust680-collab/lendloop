@@ -1,0 +1,107 @@
+/// <reference types="vite/client" />
+import { convexTest } from "convex-test";
+import { test,expect } from "vitest";
+import schema from "../convex/schema";
+import {api,internal} from "../convex/_generated/api";
+import {today} from "../convex/lib/rules";
+import {sign} from "../convex/lib/signing";
+const modules=import.meta.glob("../convex/**/*.ts");
+const data={name:"Garden shears",category:"Garden" as const,condition:"Good" as const,description:"Clean and sharp"};
+function setup(){
+  const t=convexTest(schema,modules);
+  return {t,alice:t.withIdentity({name:"Alice",tokenIdentifier:"alice"}),bob:t.withIdentity({name:"Bob",tokenIdentifier:"bob"}),eve:t.withIdentity({name:"Eve",tokenIdentifier:"eve"}),day:today()};
+}
+test("anonymous projection, blocked anonymous writes, own listing and role permissions",async()=>{
+ const {t,alice,bob}=setup();const a=await alice.mutation(api.users.ensure,{});await bob.mutation(api.users.ensure,{});
+ const id=await alice.mutation(api.tools.create,data);
+ expect(await t.query(api.tools.publicList,{})).toEqual([{name:data.name,category:data.category}]);
+ await expect(t.mutation(api.tools.create,data)).rejects.toThrow();
+ await expect(bob.mutation(api.tools.edit,{id,...data,name:"stolen"})).rejects.toThrow();
+ await expect(bob.mutation(api.tools.remove,{id})).rejects.toThrow();
+ await expect(bob.mutation(api.users.setTrusted,{id:a,trusted:true})).rejects.toThrow();
+ await t.mutation(internal.users.promote,{identity:"bob"});
+ await bob.mutation(api.users.setTrusted,{id:a,trusted:true});
+ expect((await bob.query(api.tools.list,{}))[0].trusted).toBe(true);
+ await bob.mutation(api.tools.remove,{id});expect(await t.query(api.tools.publicList,{})).toEqual([]);
+});
+test("loan access, atomic conflict checks, state transitions and outbox",async()=>{
+ const {t,alice,bob,eve,day}=setup();await Promise.all([alice.mutation(api.users.ensure,{}),bob.mutation(api.users.ensure,{}),eve.mutation(api.users.ensure,{})]);
+ const toolId=await alice.mutation(api.tools.create,data);
+ await expect(alice.mutation(api.loans.request,{toolId,start:day,end:day})).rejects.toThrow();
+ const l=await bob.mutation(api.loans.request,{toolId,start:day,end:day});
+ const other=await eve.mutation(api.loans.request,{toolId,start:day,end:day});
+ await expect(bob.mutation(api.loans.change,{id:l,next:"approved"})).rejects.toThrow();
+ await expect(eve.mutation(api.loans.change,{id:l,next:"declined"})).rejects.toThrow();
+ await alice.mutation(api.loans.change,{id:l,next:"approved"});
+ await expect(alice.mutation(api.loans.change,{id:other,next:"approved"})).rejects.toThrow();
+ expect((await eve.query(api.loans.list,{})).map(x=>x.id)).toEqual([other]);
+ expect(await t.query(api.tools.publicList,{})).toEqual([]);
+ await expect(bob.mutation(api.loans.change,{id:l,next:"returned"})).rejects.toThrow();
+ await alice.mutation(api.loans.change,{id:l,next:"returned"});
+ const events=await t.run(ctx=>ctx.db.query("outbox").collect());expect(events.length).toBe(4);
+ const first=events.find(e=>e.loanId===l&&e.status==="pending")!;
+ const args={kind:"request" as const,eventKey:first.eventKey,loanId:l,recipientId:first.recipientId};
+ expect(await t.mutation(internal.automation.record,args)).toEqual({result:"recorded"});
+ expect(await t.mutation(internal.automation.record,args)).toEqual({result:"duplicate"});
+ expect((await bob.query(api.loans.list,{}))[0].activity).toHaveLength(1);
+});
+test("signed HTTP endpoints, overdue filtering, writeback deduplication and return race",async()=>{
+ const {t,alice,bob,day}=setup();const lenderId=await alice.mutation(api.users.ensure,{}),borrowerId=await bob.mutation(api.users.ensure,{});
+ const toolId=await alice.mutation(api.tools.create,data);
+ const l=await t.run(ctx=>ctx.db.insert("loans",{toolId,toolName:data.name,lenderId,borrowerId,start:"2020-01-01",end:"2020-01-02",status:"approved",version:2}));
+ const secret="integration-secret-at-least-32-characters";
+ process.env.N8N_TO_CONVEX_SECRET=secret;
+ const path="/automation/overdue";
+ expect((await t.fetch(path,{method:"POST",body:"{}"})).status).toBe(401);
+ const signed=await sign(secret,{op:"overdue",day,cursor:null});
+ const response=await t.fetch(path,{method:"POST",body:JSON.stringify(signed)});
+ expect(response.status).toBe(200);const result=await response.json();expect(result.items).toHaveLength(1);
+ const payload={op:"record",kind:"reminder",day,...result.items[0]};
+ const post=async()=>t.fetch("/automation/record",{method:"POST",body:JSON.stringify(await sign(secret,payload))});
+ expect(await (await post()).json()).toEqual({result:"recorded"});
+ expect(await (await post()).json()).toEqual({result:"duplicate"});
+ await alice.mutation(api.loans.change,{id:l,next:"returned"});
+ expect((await t.query(internal.automation.overdue,{day,cursor:null})).items).toHaveLength(0);
+});
+test("outbox lease, receipt requirement and visible retry",async()=>{
+ const {t,alice,bob,day}=setup();await alice.mutation(api.users.ensure,{});await bob.mutation(api.users.ensure,{});
+ const toolId=await alice.mutation(api.tools.create,data);await bob.mutation(api.loans.request,{toolId,start:day,end:day});
+ const [e]=await t.mutation(internal.automation.claim,{});expect(e.attempts).toBe(1);
+ expect(await t.mutation(internal.automation.claim,{})).toEqual([]);
+ await t.mutation(internal.automation.finish,{id:e._id,attempt:1,ok:true});
+ expect((await t.run(ctx=>ctx.db.get(e._id)))?.state).toBe("pending");
+ await t.run(ctx=>ctx.db.patch(e._id,{nextAt:0}));
+ const [retry]=await t.mutation(internal.automation.claim,{});expect(retry.attempts).toBe(2);
+ await t.mutation(internal.automation.record,{kind:"request",eventKey:e.eventKey,loanId:e.loanId,recipientId:e.recipientId});
+ await t.mutation(internal.automation.finish,{id:e._id,attempt:2,ok:true});
+ expect((await t.run(ctx=>ctx.db.get(e._id)))?.state).toBe("sent");
+});
+test("simultaneous approvals cannot double book and admin removal preserves history",async()=>{
+ const {t,alice,bob,eve,day}=setup();await Promise.all([alice.mutation(api.users.ensure,{}),bob.mutation(api.users.ensure,{}),eve.mutation(api.users.ensure,{})]);
+ const toolId=await alice.mutation(api.tools.create,data);
+ const [a,b]=await Promise.all([bob.mutation(api.loans.request,{toolId,start:day,end:day}),eve.mutation(api.loans.request,{toolId,start:day,end:day})]);
+ const results=await Promise.allSettled([alice.mutation(api.loans.change,{id:a,next:"approved"}),alice.mutation(api.loans.change,{id:b,next:"approved"})]);
+ expect(results.filter(x=>x.status==="fulfilled")).toHaveLength(1);
+ const approved=(await alice.query(api.loans.list,{})).find(x=>x.status==="approved")!;
+ const operator=t.withIdentity({name:"Admin",tokenIdentifier:"admin"});await operator.mutation(api.users.ensure,{});
+ await t.mutation(internal.users.promote,{identity:"admin"});
+ expect(await operator.query(api.loans.list,{})).toHaveLength(2);
+ await expect(operator.mutation(api.loans.change,{id:approved.id,next:"returned"})).rejects.toThrow();
+ await operator.mutation(api.tools.remove,{id:toolId});
+ expect(await operator.query(api.tools.list,{})).toEqual([]);
+ expect(await operator.query(api.loans.list,{})).toHaveLength(2);
+ await alice.mutation(api.loans.change,{id:approved.id,next:"returned"});
+});
+test("wrong recipient and stale delivery completion are rejected",async()=>{
+ const {t,alice,bob,day}=setup();const lenderId=await alice.mutation(api.users.ensure,{}),borrowerId=await bob.mutation(api.users.ensure,{});
+ const toolId=await alice.mutation(api.tools.create,data);const loanId=await bob.mutation(api.loans.request,{toolId,start:day,end:day});
+ const [e]=await t.mutation(internal.automation.claim,{});
+ await expect(t.mutation(internal.automation.record,{kind:"request",eventKey:e.eventKey,loanId,recipientId:borrowerId})).rejects.toThrow();
+ await t.run(ctx=>ctx.db.patch(e._id,{nextAt:0}));
+ const [newLease]=await t.mutation(internal.automation.claim,{});expect(newLease.attempts).toBe(2);
+ await t.mutation(internal.automation.finish,{id:e._id,attempt:1,ok:false});
+ expect((await t.run(ctx=>ctx.db.get(e._id)))?.state).toBe("sending");
+ expect(await t.mutation(internal.automation.record,{kind:"request",eventKey:e.eventKey,loanId,recipientId:lenderId})).toEqual({result:"recorded"});
+ await t.mutation(internal.automation.finish,{id:e._id,attempt:2,ok:true});
+ expect((await t.run(ctx=>ctx.db.get(e._id)))?.state).toBe("sent");
+});

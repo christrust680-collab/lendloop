@@ -1,0 +1,219 @@
+{
+  "name": "LendLoop \u00b7 Daily overdue reminders",
+  "id": "LendLoopOverdue01",
+  "active": false,
+  "nodes": [
+    {
+      "id": "ed44ef71-ffe3-50a8-bb44-87a608d85f69",
+      "name": "Daily at 09 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7ac5d471-8b21-50da-9d8e-42806d359f7d",
+      "name": "Initialize page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{json:{day:new Date().toISOString().slice(0,10),cursor:null}}];"
+      }
+    },
+    {
+      "id": "1c9f0151-e53e-5ccd-a687-cd6b9ba9f174",
+      "name": "Sign overdue fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nfunction sign(data) {\n  const secret = $env.N8N_TO_CONVEX_SECRET;\n  if (!secret || secret.length < 32) throw new Error('Missing signing secret');\n  const timestamp = Date.now();\n  const payload = JSON.stringify(data);\n  const signature = crypto.createHmac('sha256',secret).update(timestamp+'.'+payload).digest('hex');\n  return {timestamp,payload,signature};\n}\nconst {day,cursor}=$input.first().json; return [{json:{envelope:sign({op:'overdue',day,cursor})}}];"
+      }
+    },
+    {
+      "id": "dd74bba9-4af0-502f-9c5d-a4bef2497fc0",
+      "name": "Fetch overdue page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/automation/overdue' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.envelope) }}",
+        "options": {
+          "timeout": 15000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "d667afec-0d94-5c16-bb60-5d7d16ff7c64",
+      "name": "Build reminder writebacks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        -120
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nfunction sign(data) {\n  const secret = $env.N8N_TO_CONVEX_SECRET;\n  if (!secret || secret.length < 32) throw new Error('Missing signing secret');\n  const timestamp = Date.now();\n  const payload = JSON.stringify(data);\n  const signature = crypto.createHmac('sha256',secret).update(timestamp+'.'+payload).digest('hex');\n  return {timestamp,payload,signature};\n}\nconst page=$input.first().json;\nconst day=page.day;\nif(typeof day!=='string'||!Array.isArray(page.items)) throw new Error('Invalid overdue response');\nreturn page.items.map(item=>({json:{envelope:sign({op:'record',kind:'reminder',day,eventKey:item.eventKey,loanId:item.loanId,recipientId:item.recipientId})}}));"
+      }
+    },
+    {
+      "id": "161aed5f-c274-516c-b981-1e9586eacac0",
+      "name": "Record each reminder once",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        -120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/automation/record' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.envelope) }}",
+        "options": {
+          "timeout": 15000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "3b91ccd9-4151-5ce6-889b-831a19c022d4",
+      "name": "Continue if more pages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        140
+      ],
+      "parameters": {
+        "jsCode": "const {cursor,day}=$input.first().json; if(cursor===null)return []; if(typeof cursor!=='string')throw new Error('Invalid cursor');return [{json:{day,cursor}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Daily at 09 UTC": {
+      "main": [
+        [
+          {
+            "node": "Initialize page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialize page": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign overdue fetch": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue page": {
+      "main": [
+        [
+          {
+            "node": "Build reminder writebacks",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Continue if more pages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build reminder writebacks": {
+      "main": [
+        [
+          {
+            "node": "Record each reminder once",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Continue if more pages": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true,
+    "errorWorkflow": "LendLoopError001"
+  },
+  "pinData": {}
+}

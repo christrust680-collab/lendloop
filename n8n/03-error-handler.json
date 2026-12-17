@@ -1,0 +1,52 @@
+{
+  "name": "LendLoop \u00b7 Automation failure log",
+  "id": "LendLoopError001",
+  "active": false,
+  "nodes": [
+    {
+      "id": "6c4c77ae-2b30-56db-bb9c-74a675b6cc28",
+      "name": "Error trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "2974072e-ee2f-50e0-a687-d47f4687e1f4",
+      "name": "Log safe incident",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const e=$input.first().json;\nconst incident={workflow:e.workflow?.name||'unknown',executionId:e.execution?.id||'trigger',node:e.execution?.lastNodeExecuted||'trigger',at:new Date().toISOString()};\nconsole.error('LendLoop automation failure',JSON.stringify(incident));\nreturn [{json:incident}];"
+      }
+    }
+  ],
+  "connections": {
+    "Error trigger": {
+      "main": [
+        [
+          {
+            "node": "Log safe incident",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": true
+  },
+  "pinData": {}
+}
