@@ -4,7 +4,7 @@ Borrow what you need. Lend what you don't.
 
 A mobile-friendly neighborhood lending board built for the Fluence full-stack take-home exercise. The implementation uses Next.js App Router, React, TypeScript, Clerk, Convex and n8n. This repository uses synthetic data only.
 
-**Status:** local source, unit tests and simulated Convex integration tests; no deployed demo, live Clerk account, Convex deployment, public GitHub repo or running n8n instance is included. Follow the setup and live acceptance checklist before submission. See [verification](docs/VERIFICATION.md).
+Status: Implemented and tested in a live development environment using Clerk, Convex, Next.js and self-hosted n8n through Docker. The core lending lifecycle, signed webhook delivery, mock notification receipts and overdue reminders have been verified. TypeScript checks and the production build passed, and the production dependency audit reported zero vulnerabilities. The source code is publicly available on GitHub. Detailed verification results are documented in docs/VERIFICATION.md. A publicly hosted application demo is not included.
 
 ## Quick start
 
